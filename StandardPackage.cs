@@ -44,6 +44,14 @@ internal static class StandardPackage {
         }).Take(40).ToList();
         var mono=assets.Where(a=>new Uri((string)a["browser_download_url"]).Segments.Last().ToLowerInvariant().Contains("bepinex5")).ToList();
         if(mono.Count==1)assets=mono;
+        // NOMM and the versioned download may be aliases of the very same archive.
+        // Never guess between distinct builds, or accept a missing digest as proof.
+        if(assets.Count>1){
+            var hashes=assets.Select(a=>(string)a["digest"]).Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
+            if(hashes.Length==1 && hashes[0]!=null && Regex.IsMatch(hashes[0],@"\Asha256:[A-Fa-f0-9]{64}\z") &&
+                assets.Select(a=>Kind((string)a["browser_download_url"])).Distinct().Count()==1)
+                assets=assets.Take(1).ToList();
+        }
         if(assets.Count!=1)throw new InvalidDataException("This release has no single compatible download. Use a direct ZIP or DLL link.");
         var sha=(string)assets[0]["digest"];
         if(sha!=null&&Regex.IsMatch(sha,@"\Asha256:[A-Fa-f0-9]{64}\z"))digest=sha.Substring(7).ToLowerInvariant();
@@ -82,15 +90,24 @@ internal static class StandardPackage {
                 string prefix="BepInEx/plugins/";
                 var entries=zip.Entries.Where(e=>!e.FullName.EndsWith("/",StringComparison.Ordinal)).ToList();
                 bool layout=entries.Any(e=>e.FullName.StartsWith(prefix,StringComparison.OrdinalIgnoreCase));
+                bool infantry=expected.id=="leo.no.infantry" &&
+                    entries.Any(e=>e.FullName==(layout?prefix:"")+"NOInfantry/NOInfantry.dll");
                 long total=0;
                 foreach(var e in entries){
                     var name=Rel(e.FullName);
                     int unix=(e.ExternalAttributes>>16)&0xf000;
                     if((unix!=0&&unix!=0x8000)||(e.ExternalAttributes&0x400)!=0)throw new InvalidDataException("Archive links are not supported.");
+                    if(name.EndsWith(".exe",StringComparison.OrdinalIgnoreCase))
+                        throw new InvalidDataException("This archive includes a program. Choose the DLL-only release.");
                     if(layout&&!name.StartsWith(prefix,StringComparison.OrdinalIgnoreCase))continue;
-                    var dest=layout?name.Substring(prefix.Length):expected.id+"/"+name;
+                    var dest=layout?name.Substring(prefix.Length):infantry?name:expected.id+"/"+name;
                     var ext=Path.GetExtension(dest).ToLowerInvariant();
                     if(ext==".md"||ext==".txt"||ext==".pdb")continue;
+                    // AMMDD is already running. A Complete package never gets to
+                    // install or update this checker as a side effect of another mod.
+                    if(infantry&&dest=="NOInfantry/MissionModChecker/MissionModChecker.dll")continue;
+                    bool infantryData=infantry && (dest=="NOInfantry/Audio/Cast/cast.tsv" ||
+                        Regex.IsMatch(dest,@"\ANOInfantry/VisualBake_[0-9]+(?:\.[0-9]+){1,3}/(?:mesh|texture)-[0-9a-fA-F]{24}\.bin\.gz\z"));
                     // XML API documentation next to its DLL is not runtime content.
                     if(ext==".xml"&&entries.Any(s=>String.Equals(s.FullName,
                         Path.ChangeExtension(e.FullName,".dll"),StringComparison.OrdinalIgnoreCase)))continue;
@@ -99,7 +116,7 @@ internal static class StandardPackage {
                     if(name.EndsWith(exampleSuffix,StringComparison.OrdinalIgnoreCase)&&
                         entries.Any(s=>String.Equals(s.FullName,name.Substring(0,name.Length-exampleSuffix.Length)+".dll",StringComparison.OrdinalIgnoreCase)))continue;
                     bool license=String.Equals(Path.GetFileName(dest),"LICENSE",StringComparison.OrdinalIgnoreCase);
-                    if(!license&&!new[]{".dll",".nobp",".bundle",".assetbundle",".ogg",".wav",".mp3",".png",".jpg",".jpeg",".dds",".json"}.Contains(ext))
+                    if(!license&&!infantryData&&!new[]{".dll",".nobp",".bundle",".assetbundle",".ogg",".wav",".mp3",".png",".jpg",".jpeg",".dds",".json"}.Contains(ext))
                         throw new InvalidDataException("Unsupported package file: "+dest);
                     if(e.Length<0||e.Length>MaxBytes||(total+=e.Length)>96L*1024*1024)throw new InvalidDataException("Unpacked package is too large.");
                     var staged=Path.Combine(dir,Guid.NewGuid().ToString("N")+".stage");

@@ -30,14 +30,6 @@ public static class PackageTests {
     public static string Run(string release){
         int count=0;
         Action<bool> check=b=>{if(!b)throw new Exception("Package check "+(count+1));count++;};
-        var pluginRoot=Path.Combine(Path.GetTempPath(),"no-test-plugins");
-        var standard=Path.Combine(pluginRoot,"MissionModChecker");
-        var bundled=Path.Combine(pluginRoot,"NOInfantry","MissionModChecker");
-        check(KnownUpgrade.RestartHelper(Path.Combine(standard,"MissionModChecker.dll"),pluginRoot)==Path.Combine(standard,"RestartNuclearOption.exe"));
-        check(KnownUpgrade.RestartHelper(Path.Combine(bundled,"MissionModChecker.dll"),pluginRoot)==Path.Combine(bundled,"RestartNuclearOption.exe"));
-        check(KnownUpgrade.RestartHelper(Path.Combine(pluginRoot+"-elsewhere","MissionModChecker.dll"),pluginRoot)==null);
-        check(KnownUpgrade.RestartHelper(null,pluginRoot)==null);
-        check(KnownUpgrade.RestartHelper(Path.Combine(pluginRoot,"..","Escape","MissionModChecker.dll"),pluginRoot)==null);
         check(KnownUpgrade.Source("leo.nuclearoption.editortools",KnownUpgrade.EditorOld,"0.8.5")==KnownUpgrade.EditorZip);
         check(KnownUpgrade.Source("leo.nuclearoption.editortools",KnownUpgrade.EditorOld,"0.8.6")==KnownUpgrade.EditorOld);
         check(KnownUpgrade.Source("unrelated",KnownUpgrade.EditorOld,"0.8.5")==KnownUpgrade.EditorOld);
@@ -85,7 +77,10 @@ public static class PackageTests {
                 var result=StandardPackage.Stage(editorPath,dl+"fixture.zip",dir,et,out ver);
                 check(ver.ToString()=="0.8.4"&&result.ContainsKey("NOEditorTools/NOEditorTools.dll"));
             }
-            var cmPath=Path.Combine(Path.GetDirectoryName(release),"AMMDD-0.6.7","Fixtures","ConfigurationManager-18.4.1.zip");
+            var cmPath=Path.Combine(release,"ConfigurationManager-18.4.1.zip");
+            var previous=Path.Combine(Path.GetDirectoryName(release),"AMMDD-0.6.7","Fixtures","ConfigurationManager-18.4.1.zip");
+            if(!File.Exists(cmPath)&&File.Exists(previous))cmPath=previous;
+            if(File.Exists(cmPath)){
             var cm=new Requirement{id="com.bepis.bepinex.configurationmanager",minVersion="18.4.1"};
             var cmStaged=StandardPackage.Stage(cmPath,mono,dir,cm,out ver);
             check(ver>=new Version("18.4.1")&&cmStaged.Keys.Any(k=>k.EndsWith("/ConfigurationManager.dll")));
@@ -95,6 +90,7 @@ public static class PackageTests {
             using(var stream=File.Open(strayXml,FileMode.Open))using(var z=new ZipArchive(stream,ZipArchiveMode.Update))
                 using(var w=new StreamWriter(z.CreateEntry("BepInEx/plugins/ConfigurationManager/Standalone.xml").Open()))w.Write("<test/>");
             bad(()=>StandardPackage.Stage(strayXml,mono,dir,cm,out ver));
+            }
             var audio=Path.Combine(dir,"audio.zip");
             Action<string[]> zipAudio=entries=>{
                 using(var f=File.Create(audio))using(var z=new ZipArchive(f,ZipArchiveMode.Create))
@@ -138,7 +134,7 @@ public static class PackageTests {
             }
             bad(()=>StandardPackage.Stage(invalid,dl+"fixture.zip",dir,inf,out ver));
         } finally {Directory.Delete(dir,true);}
-        return count+" package checks passed.";
+        return count+" package checks passed. Optional local archive fixtures under "+release;
     }
 }
 

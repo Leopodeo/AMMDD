@@ -11,7 +11,7 @@ using NuclearOption.SavedMission;
 using UnityEngine;
 
 namespace MissionModChecker {
-[BepInPlugin(Guid, "AMMDD", "0.6.11")]
+[BepInPlugin(Guid, "AMMDD", "0.6.12")]
 public sealed partial class Checker : BaseUnityPlugin {
     public const string Guid = "leo.nuclearoption.missionmodchecker";
     internal static Checker Instance;
@@ -27,17 +27,14 @@ public sealed partial class Checker : BaseUnityPlugin {
         catalogRefreshAt=Time.realtimeSinceStartup+30f;
         try {nomm=NommCatalog.ReadLocal();} catch(Exception e) {nomm=null;Logger.LogDebug("NOMM registry: "+e.Message);}
     }
-    void OpenNomm() {
+    void CopyNommPath() {
         try {
             string path=nommExe.Value.Trim();
-            if(path.Length==0){Application.OpenURL(NommCatalog.ReleasesUrl);return;}
-            // The executable path comes only from the player's local config, never from a mission.
-            if(!Path.IsPathRooted(path)||path.StartsWith(@"\\")||!Path.GetExtension(path).Equals(".exe",StringComparison.OrdinalIgnoreCase)||!File.Exists(path))
-                throw new InvalidOperationException("Set NOMM Executable to the full local path of your NOMM .exe.");
-            System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(Path.GetFullPath(path)) {
-                UseShellExecute=false, WorkingDirectory=Path.GetDirectoryName(Path.GetFullPath(path))
-            });
-        } catch(Exception e){notice="Couldn't open NOMM: "+e.Message;}
+            if(!Path.IsPathRooted(path)||path.StartsWith(@"\\")||!File.Exists(path))
+                throw new InvalidOperationException("Set the local NOMM path in the AMMDD settings.");
+            GUIUtility.systemCopyBuffer=Path.GetFullPath(path);
+            notice="NOMM path copied. Open it from your file manager.";
+        } catch(Exception e){notice="Couldn't copy the NOMM path. "+e.Message;}
     }
     void ExportPack() {
         try {
@@ -55,7 +52,7 @@ public sealed partial class Checker : BaseUnityPlugin {
     List<Requirement> missing;
     void Awake() {
         Instance=this;
-        nommExe=Config.Bind("NOMM","Executable", "", "Optional full path to your own local NOMM executable. Used only when you click Open NOMM; never set by missions.");
+        nommExe=Config.Bind("NOMM","Executable", "", "Optional local NOMM path used by Copy NOMM path. AMMDD never runs this file.");
         patches=new Harmony(Guid);
         Hook(typeof(MissionSaveLoad).FullName, "TryReadJson",
             new[]{typeof(MissionKey),typeof(string),typeof(Mission).MakeByRefType(),typeof(string).MakeByRefType()}, "BeforeDeserialization", false);
@@ -187,6 +184,7 @@ public sealed partial class Checker : BaseUnityPlugin {
         } catch(Exception e){Logger.LogWarning(e.Message);Show(key.Name,null,"The requirements file could not be read. Ask the mission author for a corrected copy.");return false;}
     }
     void Show(string heading,List<Requirement> mods,string error){
+        pendingResume=null;
         playKey=default(MissionKey); editorAudioRepair=false; allRequirements=null; confirmPack=false; notice=null; details=false; playerReady=false; failedDownload=null; verifiedDownloads.Clear(); reviewReady=false; inspected.Clear(); manual.Clear();
         title=heading; missing=mods; problem=error; visible=true; author=false;
     }

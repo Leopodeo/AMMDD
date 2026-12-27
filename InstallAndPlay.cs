@@ -3,14 +3,10 @@ using System;
 using System.Collections;
 using System.Collections.Generic;
 using System.IO;
-using System.IO.Compression;
 using System.Linq;
-using System.Security.Cryptography;
-using System.Diagnostics;
 using BepInEx;
 using BepInEx.Bootstrap;
 using HarmonyLib;
-using Newtonsoft.Json;
 using NuclearOption.SavedMission;
 using NuclearOption.Networking;
 using UnityEngine;
@@ -18,14 +14,12 @@ using UnityEngine.Networking;
 
 namespace MissionModChecker {
 public sealed partial class Checker {
-    sealed class Resume {
-        public string Key, Workshop, MissionHash, ManifestHash;
-        public long ExpiresUtc;
-    }
+    MissionResume pendingResume, startupResume;
+    readonly HashSet<string> installedThisSession=new HashSet<string>(StringComparer.OrdinalIgnoreCase);
     static string ResumePath => Path.Combine(Paths.ConfigPath,"MissionModChecker","InstallAndPlay.json");
     MissionKey playKey;
     bool installing, resumeStopped, editorAudioRepair;
-    int installStep, downloadIndex, downloadCount;
+    int downloadIndex, downloadCount;
     float downloadFraction=-1;
     string failedDownload;
     bool retryDownload,cancelInstall,reviewReady,approveInstall,skipDownload;
@@ -34,10 +28,8 @@ public sealed partial class Checker {
     readonly Dictionary<string,string> inspected=new Dictionary<string,string>(StringComparer.OrdinalIgnoreCase);
     readonly Dictionary<string,string> manual=new Dictionary<string,string>(StringComparer.OrdinalIgnoreCase);
     float resumeStarted=-1f, nextResumeCheck;
-    static string Digest(string path) {
-        using(var sha=SHA256.Create())using(var stream=File.OpenRead(path))
-            return BitConverter.ToString(sha.ComputeHash(stream)).Replace("-","").ToLowerInvariant();
-    }
+    static string SafeTarget(string relative) => ReviewedInstall.Target(Paths.PluginPath,relative);
+    static string Digest(string path) => AudioPackage.Hash(path);
     void OfferInstall(MissionPicker picker,MissionKey key) {
         playKey=default(MissionKey);
         if(installing || GameManager.gameState!=GameState.Menu) return;
@@ -69,7 +61,7 @@ public sealed partial class Checker {
     }
     List<Requirement> InstallPlan() {
         if(!playKey.IsValid()||missing==null||missing.Count==0)return null;
-        var list=missing.Where(m=>StandardPackage.Kind(SourceFor(m))!=null&&(m.IsAudio||!Chainloader.PluginInfos.ContainsKey(m.id)||LoadedUpgradePath(m,SourceFor(m))!=null)).OrderBy(m=>m.IsAudio?1:0).ToList();
+        var list=missing.Where(m=>!installedThisSession.Contains(m.id)&&StandardPackage.Kind(SourceFor(m))!=null&&(m.IsAudio||!Chainloader.PluginInfos.ContainsKey(m.id)||LoadedUpgradePath(m,SourceFor(m))!=null)).OrderBy(m=>m.IsAudio?1:0).ToList();
         return list.Count==0?null:list;
     }
     void StartInstall() {
@@ -77,32 +69,22 @@ public sealed partial class Checker {
         if(installing||plan==null)return;
         verifiedDownloads.Clear();inspected.Clear();manual.Clear();
         foreach(var m in missing.Where(m=>!plan.Contains(m))){
-            manual[m.id]=Chainloader.PluginInfos.ContainsKey(m.id)?"Installed copy needs a manual update":"Use the download page for this package";
+            manual[m.id]=installedThisSession.Contains(m.id)?"Restart to load this mod.":Chainloader.PluginInfos.ContainsKey(m.id)?"Installed copy needs a manual update":"Use the download page for this package";
         }
         failedDownload=null;retryDownload=cancelInstall=reviewReady=approveInstall=skipDownload=false;
-        installStep=0; downloadCount=plan.Count; downloadIndex=0; downloadFraction=-1; installing=true;
+        pendingResume=null; downloadCount=plan.Count; downloadIndex=0; downloadFraction=-1; installing=true;
         notice="Inspecting downloads. Nothing will install until you approve."; playerReady=false;
         StartCoroutine(ReportInstall(InstallAndPlay(playKey,plan)));
     }
     IEnumerator InstallAndPlay(MissionKey key,List<Requirement> plan) {
         var dir=Path.Combine(Paths.ConfigPath,"MissionModChecker","stage-"+System.Guid.NewGuid().ToString("N"));
-        var files=new Dictionary<string,string>(StringComparer.OrdinalIgnoreCase);
-        var added=new List<string>();
-        var upgrades=new Dictionary<string,string>(StringComparer.OrdinalIgnoreCase);
-        var upgradeArgs=new List<string>();
-        var receipts=new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        var replaced=new Dictionary<string,string>(StringComparer.OrdinalIgnoreCase);
-        bool audioOnly=plan.All(p=>p.IsAudio);
+        var batch=new ReviewedInstall(Paths.PluginPath,message=>Logger.LogWarning(message));
         var originalState=GameManager.gameState;
-        bool success=false, ticketWritten=false;
+        bool success=false;
         string stagedEditorDir=null;
         try {
             Directory.CreateDirectory(dir);
-            var missionFile=JsonPath(key);
-            var manifestFile=ReadPath(key);
-            var ticket=new Resume { Key=key.Key, Workshop=key.WorkshopId.HasValue?key.WorkshopId.Value.ToString():null,
-                MissionHash=Digest(missionFile), ManifestHash=Digest(manifestFile), ExpiresUtc=DateTime.UtcNow.AddMinutes(10).Ticks };
-            var plugin=KnownUpgrade.RestartHelper(Info.Location, Paths.PluginPath);
+            var ticket=MissionResume.Capture(key.Key,key.WorkshopId?.ToString(),JsonPath(key),ReadPath(key));
             foreach(var p in plan){
                 downloadIndex++; downloadFraction=-1;
                 notice="Inspecting "+p.name+"."; playerReady=false;
@@ -169,14 +151,7 @@ public sealed partial class Checker {
                         var dll=staged.Keys.FirstOrDefault(k=>String.Equals(Path.GetFileName(k),"NOEditorTools.dll",StringComparison.OrdinalIgnoreCase));
                         if(dll!=null)editorDir=Path.GetDirectoryName(dll);
                     }
-                    foreach(var f in staged){
-                        var output=SafeTarget(f.Key);
-                        if((files.TryGetValue(f.Key,out string prior)&&Digest(prior)!=Digest(f.Value))||
-                           AudioPackage.Conflicts(output,f.Value,String.Equals(f.Key,upgrade,StringComparison.OrdinalIgnoreCase)||(p.IsAudio&&String.Equals(f.Key,audioRoot+"/"+AudioPackage.Receipt,StringComparison.OrdinalIgnoreCase))))throw new IOException("An existing file differs from the verified package. Your copy was preserved.");
-                    }
-                    if(upgrade!=null)upgrades.Add(upgrade,Digest(SafeTarget(upgrade)));
-                    foreach(var f in staged)files[f.Key]=f.Value;
-                    if(p.IsAudio)receipts.Add(audioRoot+"/"+AudioPackage.Receipt);
+                    batch.Review(staged,upgrade,p.IsAudio?audioRoot+"/"+AudioPackage.Receipt:null);
                     if(editorDir!=null)stagedEditorDir=editorDir;
                     inspected[p.id]=(p.IsAudio?"Audio only":upgrade==null?"Version "+version:"Upgrade "+Chainloader.PluginInfos[p.id].Metadata.Version+" → "+version)+"  /  "+url+"\nSHA-256: "+digest;
                     verifiedDownloads.Add(p.id);
@@ -190,126 +165,95 @@ public sealed partial class Checker {
             while(!approveInstall&&!cancelInstall)yield return null;
             reviewReady=false;playerReady=false;
             if(cancelInstall){notice="No mods were installed.";yield break;}
-            if(!audioOnly&&(manual.Count==0||upgrades.Count>0)&&(!File.Exists(plugin)||File.Exists(ResumePath)))
-                throw new IOException("The restart helper is missing or there is a pending restart.");
-            if(GameManager.gameState!=originalState || Digest(missionFile)!=ticket.MissionHash || Digest(manifestFile)!=ticket.ManifestHash)
-                throw new InvalidOperationException("The mission changed while downloading. Reopen it and try again.");
-            foreach(var f in files){
-                var output=SafeTarget(f.Key);
-                if(upgrades.TryGetValue(f.Key,out string currentHash)){
-                    if(!File.Exists(output)||Digest(output)!=currentHash||File.Exists(output+KnownUpgrade.Pending))
-                        throw new IOException("Installed copy changed or an update is already pending.");
-                    continue;
-                }
-                if(AudioPackage.Conflicts(output,f.Value,receipts.Contains(f.Key)))
-                    throw new IOException("An existing file needs a manual update: "+f.Key);
-            }
-            foreach(var f in files.OrderBy(f=>receipts.Contains(f.Key)?1:0)){
-                var output=SafeTarget(f.Key);
-                if(upgrades.TryGetValue(f.Key,out string currentHash)){
-                    var pending=SafeTarget(f.Key+KnownUpgrade.Pending);
-                    using(var from=File.OpenRead(f.Value))using(var to=new FileStream(pending,FileMode.CreateNew,FileAccess.Write,FileShare.None)){
-                        added.Add(pending);
-                        from.CopyTo(to);
-                    }
-                    upgradeArgs.Add(KnownUpgrade.Code(f.Key)+":"+currentHash+":"+Digest(f.Value));
-                    continue;
-                }
-                bool present=File.Exists(output);
-                if(present&&Digest(output)==Digest(f.Value))continue;
-                if(present&&!receipts.Contains(f.Key))throw new IOException("An existing file changed: "+f.Key);
-                Directory.CreateDirectory(Path.GetDirectoryName(output));
-                var temp=output+"."+System.Guid.NewGuid().ToString("N")+".stage";
-                try {
-                    File.Copy(f.Value,temp);
-                    if(present){
-                        var backup=temp+".bak";
-                        File.Replace(temp,output,backup);
-                        replaced.Add(output,backup);
-                    }else{File.Move(temp,output);added.Add(output);}
-                } finally{if(File.Exists(temp))File.Delete(temp);}
-            }
-            if(audioOnly){
-                if(plan.Where(p=>verifiedDownloads.Contains(p.id)).Any(p=>!AudioInstalled(p)))
+            if(GameManager.gameState!=originalState)
+                throw new InvalidOperationException("The game state changed. Reopen this mission.");
+            ticket.VerifyFiles(JsonPath(key),ReadPath(key));
+            var approved=plan.Where(p=>verifiedDownloads.Contains(p.id)).ToArray();
+            bool audioOnly=approved.All(p=>p.IsAudio);
+            batch.Commit(()=>{
+                // A newly installed editor has no live plugin yet. Its packs are
+                // checked again through Check() before a resumed mission starts.
+                if(audioOnly && approved.Any(p=>!AudioInstalled(p)))
                     throw new IOException("The installed audio did not pass verification.");
-                success=true;installing=false;playerReady=false;
-                notice=manual.Count==0?"Audio verified. No restart needed. Go back and reopen the mission.":
-                    "Ready audio installed. See the remaining package notes.";
-                if(manual.Count==0)missing.Clear();
-                yield break;
-            }
-            if(manual.Count!=0&&upgradeArgs.Count==0){
-                success=true;installing=false;playerReady=false;
-                notice="Ready packages installed. Finish the remaining mods manually, then restart Nuclear Option.";
-                yield break;
-            }
-            installStep=1; notice="Mods installed. Restarting through Steam…"; yield return null; if(manual.Count==0)using(var h=new FileStream(ResumePath,FileMode.CreateNew,FileAccess.Write,FileShare.None))
-            {ticketWritten=true;using(var w=new StreamWriter(h))w.Write(JsonConvert.SerializeObject(ticket));}
-            using(var current=Process.GetCurrentProcess()){
-                var helper=Process.Start(new ProcessStartInfo(plugin,current.Id.ToString()+(upgradeArgs.Count==0?"":" "+String.Join(" ",upgradeArgs.ToArray()))){
-                    UseShellExecute=false,CreateNoWindow=true,WorkingDirectory=Path.GetDirectoryName(plugin)});
-                if(helper==null)throw new IOException("Could not start the Steam restart helper.");
-                helper.Dispose();
-            }
+            });
             success=true;
-            notice="Mods installed. Restarting through Steam…";
-            Application.Quit();
-        } finally {
-            foreach(var old in replaced)try {
-                if(success)File.Delete(old.Value);
-                else File.Replace(old.Value,old.Key,null);
-            }catch(Exception e){Logger.LogWarning(e.Message);}
-            if(!success){
-                foreach(var path in added)try{File.Delete(path);}catch(Exception e){Logger.LogWarning(e.Message);}
-                if(ticketWritten)try{File.Delete(ResumePath);}catch(Exception e){Logger.LogWarning(e.Message);}
-                installing=false;failedDownload=null;reviewReady=false;verifiedDownloads.Clear();playerReady=false;
+            foreach(var p in approved)if(!p.IsAudio)installedThisSession.Add(p.id);
+            if(audioOnly){
+                missing.RemoveAll(p=>verifiedDownloads.Contains(p.id));
+                notice=manual.Count==0?"Audio installed. Reopen this mission to play. No restart needed.":
+                    "Audio installed. Check the remaining requirements.";
+            } else if(manual.Count!=0){
+                notice="Ready mods installed. Finish the remaining steps manually, then restart.";
+            } else {
+                // Commit first. A failed or declined restart must not undo an approved installation.
+                pendingResume=ticket;
+                notice="Press Play in Steam within "+MissionResume.Minutes+" minutes after quitting. AMMDD will check and start this mission.";
             }
+        } finally {
+            installing=false;failedDownload=null;reviewReady=false;playerReady=false;
+            if(!success)verifiedDownloads.Clear();
             try{if(Directory.Exists(dir))Directory.Delete(dir,true);}catch(Exception e){Logger.LogWarning(e.Message);}
         }
     }
-    void SafeInstallUpdate() {
-        if(resumeStopped || installing || Time.realtimeSinceStartup<nextResumeCheck) return;
-        nextResumeCheck=Time.realtimeSinceStartup+1f;
-        if(!File.Exists(ResumePath)){resumeStopped=true;return;}
-        if(GameManager.gameState!=GameState.Menu) return;
-        var main=UnityEngine.Object.FindFirstObjectByType<MainMenu>();
-        if(main==null || Convert.ToInt32(AccessTools.Property(typeof(MainMenu),"State")?.GetValue(null,null))!=2) return;
-        if(resumeStarted<0)resumeStarted=Time.realtimeSinceStartup;
+
+    void QuitForResume() {
+        if(pendingResume==null||installing||!visible||author)return;
         try {
-            if(new FileInfo(ResumePath).Length>4096)throw new IOException("Invalid restart ticket.");
-            var ticket=JsonConvert.DeserializeObject<Resume>(File.ReadAllText(ResumePath));
-            if(ticket==null || DateTime.UtcNow.Ticks>ticket.ExpiresUtc)throw new IOException("The restart ticket expired.");
+            if(GameManager.gameState!=GameState.Menu||!playKey.IsValid())
+                throw new IOException("Return to the mission picker to continue.");
+            pendingResume.VerifyFiles(JsonPath(playKey),ReadPath(playKey));
+            pendingResume.Save(ResumePath,DateTime.UtcNow);
+        } catch(Exception e) {
+            notice="Mods installed. Resume unavailable. "+e.Message;
+            Logger.LogWarning(notice);
+            return;
+        }
+        // Never let this session consume its own ticket, even if shutdown is delayed.
+        resumeStopped=true;
+        pendingResume=null;
+        ClosePanel();
+        Application.Quit();
+    }
+
+    void SafeInstallUpdate() {
+        if(resumeStopped||installing||Time.realtimeSinceStartup<nextResumeCheck)return;
+        nextResumeCheck=Time.realtimeSinceStartup+1f;
+        if(startupResume==null&&!File.Exists(ResumePath)){resumeStopped=true;return;}
+        if(GameManager.gameState!=GameState.Menu)return;
+        var main=UnityEngine.Object.FindFirstObjectByType<MainMenu>();
+        if(main==null||Convert.ToInt32(AccessTools.Property(typeof(MainMenu),"State")?.GetValue(null,null))!=2)return;
+        try {
+            if(startupResume==null){
+                startupResume=MissionResume.Take(ResumePath,DateTime.UtcNow);
+                if(startupResume==null){resumeStopped=true;return;}
+                resumeStarted=Time.realtimeSinceStartup;
+            }
+            // Never interrupt a player who has already opened the picker or joined a game.
+            if(visible||UnityEngine.Object.FindFirstObjectByType<MissionPicker>()!=null){
+                resumeStopped=true;
+                Logger.LogInfo("Mission selection is already open. Automatic start cancelled.");
+                return;
+            }
+            var ticket=startupResume;
             MissionGroup group=ticket.Workshop==null?(MissionGroup)MissionGroup.User:MissionGroup.Workshop;
-            var key=group.GetMissions().FirstOrDefault(k=>k.Key==ticket.Key &&
-                (ticket.Workshop==null ? !k.WorkshopId.HasValue : k.WorkshopId.HasValue&&k.WorkshopId.Value.ToString()==ticket.Workshop));
+            var key=group.GetMissions().FirstOrDefault(k=>ticket.Identifies(k.Key,k.WorkshopId?.ToString()));
             if(!key.IsValid()){
                 if(Time.realtimeSinceStartup-resumeStarted<45f)return;
-                throw new IOException("The saved mission was not found. Open it from the mission picker.");
+                throw new IOException("Mission unavailable. Select it from the mission picker.");
             }
-            File.Delete(ResumePath);resumeStopped=true;
-            if(Digest(JsonPath(key))!=ticket.MissionHash || Digest(ReadPath(key))!=ticket.ManifestHash)
-                throw new IOException("The mission changed after restart. Select it again to review the changes.");
-            if(!Check(key)) return;
+            resumeStopped=true;
+            key=ResolveWorkshopKey(key);
+            ticket.VerifyFiles(JsonPath(key),ReadPath(key));
+            if(!Check(key))return;
             Mission mission;string error;
             if(!key.TryLoad(out mission,out error))throw new IOException(error);
             MissionManager.SetMission(mission,false);
             NetworkManagerNuclearOption.i.StartHost(new HostOptions(SocketType.Offline,GameState.SinglePlayer,mission.MapKey));
         } catch(Exception e){
             resumeStopped=true;
-            try{File.Delete(ResumePath);}catch{}
-            Logger.LogWarning("Install & Play: "+e.Message);
-            Show("Install & Play",null,"Automatic start stopped: "+e.Message);
+            Logger.LogWarning("Mission resume stopped. "+e.Message);
+            Show("Resume mission",null,"Automatic start stopped. "+e.Message);
         }
-    }
-    static string SafeTarget(string relative) {
-        var root=Path.GetFullPath(Paths.PluginPath);
-        var file=Path.GetFullPath(Path.Combine(root,relative));
-        if(!file.StartsWith(root.TrimEnd(Path.DirectorySeparatorChar)+Path.DirectorySeparatorChar,StringComparison.OrdinalIgnoreCase))
-            throw new InvalidDataException("Unexpected package path.");
-        for(var p=file;!String.IsNullOrEmpty(p);p=Path.GetDirectoryName(p))
-            if((File.Exists(p)||Directory.Exists(p)) && (File.GetAttributes(p)&FileAttributes.ReparsePoint)!=0)
-                throw new IOException("Automatic installation does not follow linked folders.");
-        return file;
     }
     IEnumerator ReportInstall(IEnumerator job){
         using(job as IDisposable)while(true){

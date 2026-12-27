@@ -10,6 +10,8 @@ public sealed partial class Checker {
         draft.Load(Array.Empty<Requirement>());catalogTab=false;unsavedDialog=false;expanded=null;search="";
     }
     void ClosePanel(){
+        // Later / Escape keeps installed files but never schedules a mission.
+        pendingResume=null;
         visible=false;nommDetails=false;UnlockPicker();DestroyNative();
     }
     void AddRow(Requirement suggestion){

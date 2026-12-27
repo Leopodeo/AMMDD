@@ -6,17 +6,6 @@ internal static class KnownUpgrade {
     internal const string EditorOld=Releases+"playtest-2026-12-09/NOEditorTools-v0.8.4.zip";
     internal const string EditorZip=Releases+"noeditortools-v0.8.5/NOEditorTools-v0.8.5.zip";
     internal const string InfantryZip=Releases+"playtest-2026-12-09/NOInfantry-v0.7.49.5.zip";
-    internal const string Pending=".ammdd-next";
-    // Use the helper shipped with the active BepInEx plugin, including nested bundles.
-    internal static string RestartHelper(string dllLocation, string pluginRoot) {
-        if (String.IsNullOrEmpty(dllLocation) || String.IsNullOrEmpty(pluginRoot)) return null;
-        try {
-            var root=System.IO.Path.GetFullPath(pluginRoot).TrimEnd(System.IO.Path.DirectorySeparatorChar,System.IO.Path.AltDirectorySeparatorChar)+System.IO.Path.DirectorySeparatorChar;
-            var dll=System.IO.Path.GetFullPath(dllLocation);
-            if(!dll.StartsWith(root,StringComparison.OrdinalIgnoreCase)) return null;
-            return System.IO.Path.Combine(System.IO.Path.GetDirectoryName(dll),"RestartNuclearOption.exe");
-        } catch { return null; }
-    }
     internal static string Source(string id,string url,string minimum) {
         Version v;
         return id=="leo.nuclearoption.editortools"&&url==EditorOld&&
